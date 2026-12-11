@@ -1,0 +1,1521 @@
+#!/bin/bash
+# cloak — a fail-closed privacy tunnel for macOS.
+#
+# Layers:  WireGuard VPN (Proton Free / Mullvad / WARP)  ->  optional Tor on top ("ghost")
+# Guards:  pf firewall kill switch, IPv6 block, DNS forced into the tunnel,
+#          identity scrubbing (hostname, MAC, stealth firewall, Bonjour).
+# Extras:  location list + switching, Tor exit-country choice, speed tests,
+#          safety watchdog (auto-revert / auto-reconnect), outbound leak audit.
+#
+# Free and open source building blocks only: wireguard-tools, Tor, macOS pf.
+# Bash 3.2 compatible (the bash that ships with macOS).
+
+set -u
+VERSION="0.2.6"
+
+CONF_DIR="/etc/cloak"
+SAVE_DIR="$CONF_DIR/saved"
+SETTINGS="$CONF_DIR/settings"
+SPEEDS="$CONF_DIR/speeds"
+TOR_EXITS="$CONF_DIR/tor-exits"
+TORRC="$CONF_DIR/torrc"
+STATE_DIR="/var/run/cloak"
+PF_CONF="$STATE_DIR/pf.conf"
+TOR_DATA="/var/db/cloak-tor"
+TOR_LOG="/var/log/cloak-tor.log"
+WATCHDOG_LOG="/var/log/cloak-watchdog.log"
+TOR_USER="_cloaktor"
+SOCKS_PORT=9050
+SOCKS="socks5h://127.0.0.1:$SOCKS_PORT"
+TRACE_URL="https://www.cloudflare.com/cdn-cgi/trace"
+PROBE_URL="https://1.1.1.1/cdn-cgi/trace"          # reachable without DNS
+SPEED_URL="https://speed.cloudflare.com/__down?bytes="
+LAUNCHD_LABEL="com.cloak.lockdown"
+LAUNCHD_PLIST="/Library/LaunchDaemons/$LAUNCHD_LABEL.plist"
+SELF="/usr/local/bin/cloak"; [ -x "$SELF" ] || SELF="$0"
+
+if [ -x /opt/homebrew/bin/brew ]; then BREW_PREFIX=/opt/homebrew; else BREW_PREFIX=/usr/local; fi
+export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# ---------- output ----------
+if [ -t 1 ]; then
+  R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; B=$'\033[1m'; D=$'\033[2m'; N=$'\033[0m'
+else
+  R=""; G=""; Y=""; B=""; D=""; N=""
+fi
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*"; }
+bad()  { printf '%s✘%s %s\n' "$R" "$N" "$*"; }
+die()  { printf '%scloak:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+now()  { date +%s; }
+
+need_root() {
+  [ "$(id -u)" -eq 0 ] || die "this needs admin rights. Run: sudo cloak $*"
+}
+
+# ---------- one command at a time (menu bar + terminal + watchdog) ----------
+LOCKED=0
+lock() {
+  [ "$LOCKED" = 1 ] && return 0
+  mkdir -p "$STATE_DIR"; chmod 755 "$STATE_DIR"
+  i=0
+  while ! mkdir "$STATE_DIR/lock" 2>/dev/null; do
+    pid=$(cat "$STATE_DIR/lock/pid" 2>/dev/null)
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then rm -rf "$STATE_DIR/lock"; continue; fi
+    [ $i -ge 60 ] && die "another cloak command is still running (pid ${pid:-?}). Try again shortly."
+    sleep 1; i=$((i+1))
+  done
+  echo $$ > "$STATE_DIR/lock/pid"
+  LOCKED=1
+  trap 'rm -rf "$STATE_DIR/lock"' EXIT
+  trap 'exit 130' INT TERM
+}
+
+# Run a command with a time limit (macOS has no `timeout`).
+run_timeout() {
+  secs=$1; shift
+  "$@" &
+  cmdpid=$!
+  ( sleep "$secs"; kill -TERM "$cmdpid" 2>/dev/null; sleep 3; kill -KILL "$cmdpid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  wdpid=$!
+  wait "$cmdpid"; rc=$?
+  kill "$wdpid" 2>/dev/null; wait "$wdpid" 2>/dev/null
+  return $rc
+}
+
+# ---------- state (volatile, cleared at reboot) ----------
+state_get() { [ -f "$STATE_DIR/$1" ] && cat "$STATE_DIR/$1"; return 0; }
+state_set() {
+  mkdir -p "$STATE_DIR"; chmod 755 "$STATE_DIR"
+  printf '%s\n' "$2" > "$STATE_DIR/$1"; chmod 644 "$STATE_DIR/$1"
+}
+state_del() { rm -f "$STATE_DIR/$1"; }
+
+# ---------- settings (persistent) ----------
+setting() { [ -f "$SETTINGS" ] && grep "^$1=" "$SETTINGS" | tail -1 | cut -d= -f2-; return 0; }
+set_setting() {
+  mkdir -p "$CONF_DIR"
+  touch "$SETTINGS"; chmod 644 "$SETTINGS"
+  grep -v "^$1=" "$SETTINGS" > "$SETTINGS.tmp" 2>/dev/null || true
+  printf '%s=%s\n' "$1" "$2" >> "$SETTINGS.tmp"
+  mv "$SETTINGS.tmp" "$SETTINGS"; chmod 644 "$SETTINGS"
+}
+
+# ---------- speed results (persistent) ----------
+# key \t mbps \t ms \t rating \t loc \t ip \t date
+speed_line() { [ -f "$SPEEDS" ] && grep "^$1	" "$SPEEDS" | tail -1; return 0; }
+speed_field() { speed_line "$1" | cut -f"$2"; }
+speed_set() {
+  touch "$SPEEDS"; chmod 644 "$SPEEDS"
+  grep -v "^$1	" "$SPEEDS" > "$SPEEDS.tmp" 2>/dev/null || true
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(date '+%Y-%m-%d %H:%M')" >> "$SPEEDS.tmp"
+  mv "$SPEEDS.tmp" "$SPEEDS"; chmod 644 "$SPEEDS"
+}
+rating_badge() {
+  case "$1" in
+    fast) printf '%s● fast%s' "$G" "$N" ;;
+    ok)   printf '%s● ok  %s' "$Y" "$N" ;;
+    slow) printf '%s● slow%s' "$R" "$N" ;;
+    dead) printf '%s✘ dead%s' "$R" "$N" ;;
+    *)    printf '%s○ untested%s' "$D" "$N" ;;
+  esac
+}
+
+valid_name() {
+  case "$1" in ""|*[!A-Za-z0-9_=+.-]*) return 1 ;; esac
+  [ "${#1}" -le 15 ]
+}
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+upper() { printf '%s' "$1" | tr 'a-z' 'A-Z'; }
+is_ipv4() { printf '%s' "$1" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; }
+
+# All "Endpoint = ip:port" lines of a config, printed as "ip port".
+conf_endpoints() {
+  grep -iE '^[[:space:]]*Endpoint[[:space:]]*=' "$1" \
+    | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*(#.*)?$//' \
+    | while IFS= read -r ep; do
+        printf '%s %s\n' "${ep%:*}" "${ep##*:}"
+      done
+}
+conf_dns() {
+  grep -iE '^[[:space:]]*DNS[[:space:]]*=' "$1" | head -1 \
+    | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*(#.*)?$//' | tr ',' ' ' \
+    | tr ' ' '\n' | grep -E '^[0-9.]+$' | tr '\n' ' '
+}
+
+physical_ifaces() {
+  ifconfig -l | tr ' ' '\n' | grep -E '^(en|bridge)[0-9]+$' | tr '\n' ' '
+}
+active_physical_ifaces() {
+  for i in $(physical_ifaces); do
+    ifconfig "$i" 2>/dev/null | grep -q 'status: active' && printf '%s ' "$i"
+  done
+}
+network_services() {
+  networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | sed 's/^\*//'
+}
+wifi_device() {
+  networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2; exit}'
+}
+
+# ---------- firewall (pf) ----------
+# pf_build <base>   base = panic | connecting | vpn
+pf_build() {
+  base=$1
+  wg_if=$(state_get wg_if)
+  ghost=$(state_get ghost)
+  allow_lan=$(setting allow_lan)
+  phys=$(physical_ifaces)
+
+  say "# generated by cloak $VERSION on $(date)"
+  say "# base=$base ghost=${ghost:-0} tunnel=${wg_if:-none} lan=${allow_lan:-off}"
+  say "set block-policy drop"
+  say "set skip on lo0"
+  say "scrub in all"
+  say ""
+  say "# 1. Default: nothing gets in or out."
+  say "block drop all"
+  say "# 2. IPv6 is the #1 VPN leak. Kill it everywhere."
+  say "block drop quick inet6 all"
+  say ""
+  say "# 3. DHCP so Wi-Fi can still hand us a local address."
+  say "pass quick inet proto udp from any port 68 to any port 67"
+  say "pass quick inet proto udp from any port 67 to any port 68"
+
+  if [ "$allow_lan" = "on" ] && [ -n "$phys" ]; then
+    say ""
+    say "# 4. Local network (printers, AirPlay). Physical interfaces only."
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 224.0.0.0/4; do
+      say "pass out quick on { $phys } inet from any to $net"
+    done
+  fi
+
+  if [ "$base" = "connecting" ] || [ "$base" = "vpn" ]; then
+    say ""
+    say "# 5. Only the encrypted WireGuard handshake may touch the real network."
+    state_get endpoints | while read -r ip port; do
+      [ -n "$ip" ] && say "pass out quick inet proto udp from any to $ip port $port"
+    done
+  fi
+
+  if [ "$ghost" = "1" ]; then
+    say ""
+    say "# 6. GHOST: only the Tor daemon may send traffic. Everything else must"
+    say "#    go through Tor's SOCKS proxy on 127.0.0.1 or it is dropped."
+    if [ "$base" = "vpn" ] && [ -n "$wg_if" ]; then
+      say "pass out quick on $wg_if inet proto tcp from any to any user $TOR_USER"
+    elif [ "$base" = "panic" ]; then
+      say "pass out quick inet proto tcp from any to any user $TOR_USER"
+    fi
+  elif [ "$base" = "vpn" ] && [ -n "$wg_if" ]; then
+    say ""
+    say "# 6. Everything else must go through the tunnel."
+    say "pass quick on $wg_if all"
+  fi
+}
+
+pf_apply() {
+  mkdir -p "$STATE_DIR"
+  pf_build "$1" > "$PF_CONF.new"
+  chmod 644 "$PF_CONF.new"
+  if ! pfctl -nf "$PF_CONF.new" >/dev/null 2>&1; then
+    pfctl -nf "$PF_CONF.new"; die "firewall rules failed validation ($PF_CONF.new). Nothing was changed."
+  fi
+  mv "$PF_CONF.new" "$PF_CONF"
+  pfctl -q -f "$PF_CONF" 2>/dev/null || die "could not load firewall rules"
+  if [ -z "$(state_get pf_token)" ]; then
+    tok=$(pfctl -E 2>&1 | sed -n 's/.*Token : //p')
+    state_set pf_token "${tok:-none}"
+  fi
+  # Drop connections made under the old rules so nothing keeps leaking.
+  pfctl -q -F states 2>/dev/null
+  state_set pf_base "$1"
+}
+
+pf_restore() {
+  pfctl -q -f /etc/pf.conf 2>/dev/null
+  tok=$(state_get pf_token)
+  if [ -n "$tok" ] && [ "$tok" != "none" ]; then pfctl -q -X "$tok" 2>/dev/null; fi
+  state_del pf_token; state_del pf_base
+  rm -f "$PF_CONF"
+}
+
+pf_reapply() {
+  case "$(state_get mode)" in
+    vpn) pf_apply vpn ;;
+    locked|panic|ghost) pf_apply panic ;;
+  esac
+}
+
+# ---------- locations ----------
+# Turn "nl", "NL-FREE-3", "nl-free-3" ... into imported config names, best first.
+# Exact name -> just that one. Country -> every server there: fastest measured
+# first, then untested, then ones that failed last time.
+location_candidates() {
+  local a f n l loc r m score list
+  a=$(lower "$1")
+  for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .conf)
+    [ "$(lower "$n")" = "$a" ] && { printf '%s\n' "$n"; return 0; }
+  done
+  list=""
+  for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .conf)
+    l=$(lower "$n" | tr '_.' '--')
+    loc=$(lower "$(speed_field "vpn:$n" 5)")
+    case "-$l-" in *"-$a-"*) ;; *) [ "$loc" = "$a" ] || continue ;; esac
+    r=$(speed_field "vpn:$n" 4); m=$(speed_field "vpn:$n" 2); m=${m%.*}; [ -z "$m" ] && m=0
+    case "$r" in dead) score=0 ;; "") score=1 ;; *) score=$((m + 2)) ;; esac
+    list="$list$score $n
+"
+  done
+  [ -n "$list" ] || return 1
+  printf '%s' "$list" | sort -rn | awk 'NF{print $2}'
+}
+
+resolve_location() {
+  local arg a f n l loc m best bestm
+  arg=$1
+  a=$(lower "$arg")
+  for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .conf)
+    [ "$(lower "$n")" = "$a" ] && { printf '%s\n' "$n"; return 0; }
+  done
+  best=""; bestm=-1
+  for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .conf)
+    l=$(lower "$n" | tr '_.' '--')
+    loc=$(lower "$(speed_field "vpn:$n" 5)")
+    case "-$l-" in *"-$a-"*) ;; *) [ "$loc" = "$a" ] || continue ;; esac
+    [ "$(speed_field "vpn:$n" 4)" = "dead" ] && m=-1 || { m=$(speed_field "vpn:$n" 2); m=${m%.*}; [ -z "$m" ] && m=0; }
+    if [ "$m" -gt "$bestm" ] || [ -z "$best" ]; then best=$n; bestm=$m; fi
+  done
+  [ -n "$best" ] && { printf '%s\n' "$best"; return 0; }
+  return 1
+}
+
+# Connections opened BEFORE the kill switch can survive it: Apple's newer network
+# stack (Skywalk, used by Safari/iCloud for QUIC) keeps such flows on the Wi-Fi
+# card and pf never sees them. Restarting the network card forces every app to
+# reconnect, and with the kill switch armed they can only reconnect via the tunnel.
+reset_network() {
+  local dev i
+  dev=$(wifi_device)
+  for i in $(active_physical_ifaces); do
+    if [ "$i" = "$dev" ]; then
+      networksetup -setairportpower "$i" off >/dev/null 2>&1; sleep 2
+      networksetup -setairportpower "$i" on >/dev/null 2>&1
+    else
+      ifconfig "$i" down 2>/dev/null; sleep 1; ifconfig "$i" up 2>/dev/null
+    fi
+  done
+  # Wait for the network to come back (Wi-Fi rejoin + DHCP, both allowed by pf).
+  i=0
+  while [ $i -lt 30 ]; do
+    route -n get default >/dev/null 2>&1 && [ -n "$(active_physical_ifaces)" ] && break
+    sleep 1; i=$((i+1))
+  done
+  sleep 1
+}
+
+# IPv6 is blocked by pf, but some system services (mDNS/AirPlay discovery) send
+# IPv6 link-local packets through Apple's newer network path that pf never sees.
+# So while cloak protects you, IPv6 is switched off on each network service, and
+# put back exactly as it was by 'cloak off'. Saved in /etc so it survives a reboot.
+# Your own DNS settings, saved before cloak first touches anything and put back
+# by 'cloak off'. (wg-quick restores DNS itself, but not reliably when the tunnel
+# is torn down while Tor mode had changed DNS: the VPN's DNS could stay behind.)
+DNS_SAVED="$CONF_DIR/dns.saved"
+dns_snapshot() {
+  local svc dns
+  [ -f "$DNS_SAVED" ] && return 0
+  network_services > "$DNS_SAVED.svcs"
+  : > "$DNS_SAVED.tmp"
+  while IFS= read -r svc; do
+    [ -n "$svc" ] || continue
+    dns=$(networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    case "$dns" in *"aren't any"*|"") dns="Empty" ;; esac
+    is_cloak_dns "$dns" && dns="Empty"    # a leftover from an older cloak: not yours
+    printf '%s\t%s\n' "$svc" "$dns" >> "$DNS_SAVED.tmp"
+  done < "$DNS_SAVED.svcs"
+  rm -f "$DNS_SAVED.svcs"
+  mv "$DNS_SAVED.tmp" "$DNS_SAVED"; chmod 644 "$DNS_SAVED"
+}
+# True if $1 is a DNS value only cloak would set (Tor's 127.0.0.1 or a VPN config's DNS).
+is_cloak_dns() {
+  local f d
+  [ "$1" = "127.0.0.1" ] && return 0
+  for f in "$CONF_DIR"/*.conf; do
+    [ -f "$f" ] || continue
+    d=$(conf_dns "$f" | tr ',' ' ' | xargs)
+    [ -n "$d" ] && [ "$1" = "$d" ] && return 0
+  done
+  return 1
+}
+dns_apply_saved() {
+  local svc dns
+  [ -f "$DNS_SAVED" ] || return 0
+  while IFS="$(printf '\t')" read -r svc dns; do
+    [ -n "$svc" ] || continue
+    # shellcheck disable=SC2086
+    networksetup -setdnsservers "$svc" $dns >/dev/null 2>&1
+  done < "$DNS_SAVED"
+}
+dns_restore() {
+  local svc dns
+  if [ -f "$DNS_SAVED" ]; then
+    dns_apply_saved
+    # A WireGuard helper that is still exiting can write its own idea of the
+    # "original" DNS a moment later: apply ours again after it is gone.
+    sleep 2; dns_apply_saved
+    rm -f "$DNS_SAVED"
+  else
+    # No snapshot (older cloak): only repair values that cloak itself left behind.
+    local tmp; tmp=$(mktemp)
+    network_services > "$tmp"
+    while IFS= read -r svc; do
+      [ -n "$svc" ] || continue
+      dns=$(networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+      is_cloak_dns "$dns" && networksetup -setdnsservers "$svc" Empty >/dev/null 2>&1
+    done < "$tmp"
+    rm -f "$tmp"
+  fi
+  dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null
+  return 0
+}
+
+# Time zone that follows the exit country (opt-in: sudo cloak tz match).
+# Sites compare your clock's time zone with your IP's country; a mismatch is the
+# biggest single penalty on whoer-style checks. 'cloak off' restores your own zone.
+TZ_SAVED="$CONF_DIR/tz.saved"
+tz_follow() {
+  local t ip cc zone z
+  [ "$(setting tz)" = "match" ] || return 0
+  if [ "$(state_get ghost)" = "1" ]; then t=$(curl -s --max-time 15 --proxy "$SOCKS" "$TRACE_URL")
+  else t=$(curl -s --max-time 8 "$TRACE_URL"); fi
+  ip=$(printf '%s\n' "$t" | sed -n 's/^ip=//p'); cc=$(printf '%s\n' "$t" | sed -n 's/^loc=//p')
+  [ "$cc" = "T1" ] && cc=$(ip_country "$ip")
+  [ -n "$cc" ] || return 0
+  # The IP's own zone (right city in multi-zone countries like the US), asked through
+  # the tunnel; fall back to the country's main zone.
+  if [ "$(state_get ghost)" = "1" ]; then z=$(curl -s --max-time 15 --proxy "$SOCKS" 'https://ipwho.is/?fields=timezone')
+  else z=$(curl -s --max-time 8 'https://ipwho.is/?fields=timezone'); fi
+  zone=$(printf '%s' "$z" | tr -d ' \n' | sed -n 's/.*"id":"\([A-Za-z_\/+-]*\)".*/\1/p')
+  [ -n "$zone" ] && [ -f "/usr/share/zoneinfo/$zone" ] || zone=$(awk -F'\t' -v cc="$cc" '$1==cc {print $3; exit}' /usr/share/zoneinfo/zone.tab)
+  [ -n "$zone" ] || return 0
+  [ -f "$TZ_SAVED" ] || { readlink /etc/localtime | sed 's#.*/zoneinfo/##' > "$TZ_SAVED"; chmod 644 "$TZ_SAVED"; }
+  systemsetup -settimezone "$zone" >/dev/null 2>&1 && say "  Clock time zone now $zone (matches $cc)"
+}
+tz_restore() {
+  [ -f "$TZ_SAVED" ] || return 0
+  systemsetup -settimezone "$(cat "$TZ_SAVED")" >/dev/null 2>&1
+  rm -f "$TZ_SAVED"
+}
+
+V6_SAVED="$CONF_DIR/ipv6.saved"
+v6_off() {
+  local svc m
+  [ "$(setting ipv6)" = "keep" ] && return 0
+  [ -f "$V6_SAVED" ] && return 0
+  : > "$V6_SAVED.tmp"
+  network_services > "$V6_SAVED.svcs"
+  while IFS= read -r svc; do
+    [ -n "$svc" ] || continue
+    m=$(networksetup -getinfo "$svc" 2>/dev/null | sed -n 's/^IPv6: //p' | head -1)
+    case "$m" in
+      Automatic) printf '%s\tauto\n' "$svc" >> "$V6_SAVED.tmp" ;;
+      Link-local*|LinkLocal*) printf '%s\tlinklocal\n' "$svc" >> "$V6_SAVED.tmp" ;;
+      *) continue ;;   # already Off, or Manual: leave it alone
+    esac
+    networksetup -setv6off "$svc" >/dev/null 2>&1
+  done < "$V6_SAVED.svcs"
+  rm -f "$V6_SAVED.svcs"
+  mv "$V6_SAVED.tmp" "$V6_SAVED"; chmod 644 "$V6_SAVED"
+}
+v6_restore() {
+  local svc m
+  [ -f "$V6_SAVED" ] || return 0
+  while IFS="$(printf '\t')" read -r svc m; do
+    [ -n "$svc" ] || continue
+    case "$m" in
+      auto) networksetup -setv6automatic "$svc" >/dev/null 2>&1 ;;
+      linklocal) networksetup -setv6LinkLocal "$svc" >/dev/null 2>&1 ;;
+    esac
+  done < "$V6_SAVED"
+  rm -f "$V6_SAVED"
+}
+
+# Flows on the real network card that are not the VPN handshake. Prints them.
+leftover_flows() {
+  local phys eps mine i
+  phys=" $(active_physical_ifaces)"
+  mine=" "; for i in $phys; do mine="$mine$(ipconfig getifaddr "$i" 2>/dev/null) "; done
+  eps=$(state_get endpoints | awk '{print $1}' | tr '\n' '|')
+  for m in tcp udp; do
+    nettop -L 1 -n -m "$m" 2>/dev/null | awk -F, -v phys="$phys" -v eps="|$eps" -v mine="$mine" '
+      NR>1 && $2 ~ /<->/ && index(phys, " " $3 " ") {
+        split($2, a, "<->"); r=a[2]
+        l=a[1]; sub(/[:.][0-9]+$/, "", l)
+        if (!index(mine, " " l " ")) next                     # from an old address: dead
+
+        if (r ~ /^\*/) next                                   # listening sockets
+        ip=r; sub(/[:.][0-9]+$/, "", ip)
+        if (index(eps, "|" ip "|")) next                      # the VPN handshake itself
+        if (ip ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.|fe80|ff0)/) next   # local network
+        print "    " $2 " on " $3
+      }'
+  done
+}
+
+# Stop leftover wg-quick helpers and wait until they are really gone.
+wgq_stop() {
+  local i=0
+  pkill -f 'wg-quick' 2>/dev/null
+  while pgrep -f 'wg-quick' >/dev/null 2>&1 && [ $i -lt 10 ]; do sleep 0.5; i=$((i+1)); done
+  pkill -9 -f 'wg-quick' 2>/dev/null
+  return 0
+}
+
+# Tear down every tunnel cloak owns, including ones left behind by a crash.
+teardown_tunnels() {
+  local f n iface
+  for f in /var/run/wireguard/*.name; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .name)
+    [ -f "$CONF_DIR/$n.conf" ] || continue
+    iface=$(cat "$f" 2>/dev/null)
+    run_timeout 20 wg-quick down "$CONF_DIR/$n.conf" >/dev/null 2>&1
+    if [ -e "$f" ]; then
+      # wg-quick could not clean up (e.g. wireguard-go died): do it by hand.
+      [ -n "$iface" ] && pkill -f "wireguard-go $iface" 2>/dev/null
+      rm -f "$f" "/var/run/wireguard/$iface.sock" 2>/dev/null
+    fi
+  done
+  state_del active; state_del wg_if
+}
+
+handshake_age() { # seconds since last handshake on $1, or empty
+  local t
+  t=$(wg show "$1" latest-handshakes 2>/dev/null | awk '{print $2}' | sort -n | tail -1)
+  [ -n "$t" ] && [ "$t" -gt 0 ] && echo $(( $(now) - t ))
+}
+
+# One attempt to bring up config $1. Returns 0 only when the server answered.
+tunnel_up() {
+  local name wg_if pk i j
+  name=$1
+  : > "$STATE_DIR/wg.err"
+  if ! run_timeout 30 wg-quick up "$CONF_DIR/$name.conf" >/dev/null 2>"$STATE_DIR/wg.err"; then
+    [ -s "$STATE_DIR/wg.err" ] || echo "wg-quick timed out after 30s" > "$STATE_DIR/wg.err"
+    return 1
+  fi
+  wg_if=$(cat "/var/run/wireguard/$name.name" 2>/dev/null)
+  [ -n "$wg_if" ] || { echo "tunnel came up but its interface is unknown" > "$STATE_DIR/wg.err"; return 1; }
+  state_set wg_if "$wg_if"
+  pf_apply vpn
+  # Keepalives start the handshake right away (even in ghost mode, where pf
+  # blocks other traffic) and keep NAT routers from silently dropping the tunnel.
+  for pk in $(wg show "$wg_if" peers 2>/dev/null); do
+    wg set "$wg_if" peer "$pk" persistent-keepalive 25 2>/dev/null
+  done
+  # A WireGuard interface "comes up" even if the server is dead. Prove it answers.
+  i=0
+  while [ $i -lt 15 ]; do
+    [ -n "$(handshake_age "$wg_if")" ] && break
+    sleep 1; i=$((i+1))
+  done
+  if [ -z "$(handshake_age "$wg_if")" ]; then
+    echo "no handshake from the server in 15s (server down, blocked, or the key is no longer valid)" > "$STATE_DIR/wg.err"
+    return 1
+  fi
+  # A handshake is still not proof: some servers accept the key but route nothing.
+  # Fetch a page by IP (no DNS needed). Skipped in ghost mode, where only Tor may talk.
+  [ "$(state_get ghost)" = "1" ] && return 0
+  j=0
+  while [ $j -lt 6 ]; do
+    curl -s -o /dev/null --max-time 4 "$PROBE_URL" && return 0
+    j=$((j+1)); sleep 1
+  done
+  echo "NODATA: the server accepted the connection but passes no traffic" > "$STATE_DIR/wg.err"
+  return 1
+}
+
+# Connect to config $1 with the kill switch armed. Returns non-zero on failure
+# (internet then stays blocked). Never leaves a gap between old and new tunnel.
+connect_to() {
+  local name conf eps attempt reason max
+  name=$1
+  conf="$CONF_DIR/$name.conf"
+  [ -f "$conf" ] || { bad "no config named '$name'"; return 1; }
+  eps=$(conf_endpoints "$conf")
+  [ -n "$eps" ] || { bad "config $name has no Endpoint"; return 1; }
+
+  prev_mode=$(state_get mode)
+  dns_snapshot      # before anything changes DNS
+  # 1) Block everything except the NEW server's handshake ...
+  state_set endpoints "$eps"
+  state_del wg_if
+  pf_apply connecting
+  state_set mode locked
+  # 2) ... then remove the old tunnel (and any stale ones), and put your own DNS
+  #    back first, so the new tunnel records the right "original" DNS.
+  teardown_tunnels
+  wgq_stop
+  dns_apply_saved
+  say "Kill switch armed. Connecting to ${B}$name${N} ..."
+  v6_off
+  # 3) First connect: restart the network card so no older connection survives.
+  rw=$(setting reset_wifi); [ -n "$rw" ] || rw=first
+  if [ "$rw" = "always" ] || { [ "$rw" = "first" ] && [ "$prev_mode" != "vpn" ]; }; then
+    say "  Restarting the network card so old connections can't stay outside the tunnel ..."
+    reset_network
+  fi
+  attempt=1
+  while :; do
+    if tunnel_up "$name"; then break; fi
+    reason=$(cat "$STATE_DIR/wg.err" 2>/dev/null | tail -3)
+    teardown_tunnels
+    state_set endpoints "$eps"; pf_apply connecting
+    case "$reason" in NODATA*) max=2 ;; *) max=3 ;; esac
+    if [ $attempt -ge $max ]; then
+      pf_apply panic
+      bad "Could not connect to $name after $attempt tries: ${reason#NODATA: }"
+      speed_set "vpn:$name" 0 0 dead "" ""
+      return 1
+    fi
+    warn "attempt $attempt failed ($reason). Retrying ..."
+    attempt=$((attempt+1)); sleep 2
+  done
+  state_set active "$name"; state_set mode vpn
+  set_setting default "$name"
+  if [ "$(state_get ghost)" = "1" ]; then
+    set_dns_all 127.0.0.1      # wg-quick just pointed DNS at the VPN; Tor owns DNS in ghost mode
+    tor_signal HUP
+  fi
+  ok "Connected via $name ($(state_get wg_if)). Everything outside the tunnel is blocked."
+  [ "$(state_get ghost)" = "1" ] || tz_follow
+  lf=$(leftover_flows)
+  if [ -n "$lf" ]; then
+    warn "These connections are still on the real network card (Apple network stack, not filtered by pf):"
+    printf '%s\n' "$lf" | head -8
+    say "  Fix: sudo cloak resetnet   (restarts Wi-Fi; the kill switch stays armed)"
+  fi
+  return 0
+}
+
+# ---------- commands ----------
+import_one() {
+  src=$1; name=$2
+  name=$(printf '%s' "$name" | sed -E 's/^(wg|proton|protonvpn|mullvad)[-_]//I' | tr -c 'A-Za-z0-9_=+.-' '-' | cut -c1-15)
+  name=$(lower "$name")
+  valid_name "$name" || { bad "bad name '$name' (letters, digits, - _ only, max 15)"; return 1; }
+  { grep -q '^\[Interface\]' "$src" && grep -qi 'PrivateKey' "$src"; } || { bad "$src is not a WireGuard config"; return 1; }
+  grep -qi '^[[:space:]]*Endpoint' "$src" || { bad "$src has no Endpoint"; return 1; }
+
+  mkdir -p "$CONF_DIR"; chmod 755 "$CONF_DIR"
+  dst="$CONF_DIR/$name.conf"
+  if [ -f "$dst" ]; then
+    mkdir -p "$SAVE_DIR"; chmod 700 "$SAVE_DIR"
+    cp -p "$dst" "$SAVE_DIR/$name.conf.$(date +%Y%m%d-%H%M%S).bak"
+    warn "'$name' already existed: old copy backed up in $SAVE_DIR"
+  fi
+  tmp=$(mktemp)
+  # Strip hook lines: a downloaded config must never run commands as root.
+  grep -viE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' "$src" > "$tmp"
+  grep -qiE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)' "$src" && \
+    warn "removed PreUp/PostUp/PreDown/PostDown commands from the config (safety)"
+
+  # Resolve hostnames now, so connecting never needs DNS (DNS is blocked by the kill switch).
+  out=$(mktemp)
+  while IFS= read -r line || [ -n "$line" ]; do
+    if printf '%s' "$line" | grep -qiE '^[[:space:]]*Endpoint[[:space:]]*='; then
+      ep=$(printf '%s' "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*(#.*)?$//')
+      host=${ep%:*}; port=${ep##*:}
+      case "$host" in \[*|*:*) rm -f "$tmp" "$out"; bad "IPv6 endpoint $host in $src: pick an IPv4 server"; return 1 ;; esac
+      if ! is_ipv4 "$host"; then
+        ip=$(dig +short +time=3 +tries=2 A "$host" 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
+        [ -n "$ip" ] || { rm -f "$tmp" "$out"; bad "could not resolve $host"; return 1; }
+        say "  resolved $host -> $ip"
+        host=$ip
+      fi
+      printf 'Endpoint = %s:%s\n' "$host" "$port" >> "$out"
+    elif printf '%s' "$line" | grep -qiE '^[[:space:]]*(Address|DNS)[[:space:]]*=.*:'; then
+      # IPv6 is blocked everywhere, so IPv6 addresses/DNS servers only cause timeouts.
+      key=$(printf '%s' "$line" | sed -E 's/^[[:space:]]*([A-Za-z]+).*/\1/')
+      vals=$(printf '%s' "$line" | sed -E 's/^[^=]*=//' | tr ',' '\n' | tr -d ' ' | grep -v ':' | paste -sd, - | sed 's/,/, /g')
+      [ -n "$vals" ] && printf '%s = %s\n' "$key" "$vals" >> "$out"
+    else
+      printf '%s\n' "$line" >> "$out"
+    fi
+  done < "$tmp"
+  install -m 600 -o root -g wheel "$out" "$dst"
+  rm -f "$tmp" "$out"
+  [ -z "$(setting default)" ] && set_setting default "$name"
+  ok "imported '$name'"
+}
+
+cmd_import() {
+  need_root "import $*"; lock
+  [ $# -ge 1 ] || die "usage: sudo cloak import <file.conf> [name]   or   sudo cloak import ~/Downloads/*.conf"
+  if [ $# -eq 2 ] && [ -f "$1" ] && [ ! -f "$2" ]; then
+    import_one "$1" "$2" || exit 1
+  else
+    okc=0; failc=0
+    for src in "$@"; do
+      [ -f "$src" ] || { bad "no such file: $src"; failc=$((failc+1)); continue; }
+      if import_one "$src" "$(basename "$src" .conf)"; then okc=$((okc+1)); else failc=$((failc+1)); fi
+    done
+    if [ $failc -gt 0 ]; then say "Imported $okc config(s), $failc failed."; else say "Imported $okc config(s)."; fi
+  fi
+  say "See them: cloak locations     Connect: sudo cloak up <name or country>"
+}
+
+cmd_up() {
+  need_root "up $*"; lock
+  command -v wg-quick >/dev/null || die "wireguard-tools missing. Run install.sh"
+  want=${1:-$(setting default)}
+  [ -n "$want" ] || die "no config chosen. Import one first: sudo cloak import <file.conf>"
+  cands=$(location_candidates "$want") || die "no location matches '$want'. See: cloak locations"
+  cur=$(state_get active)
+  if [ -n "$cur" ] && printf '%s\n' "$cands" | grep -qx "$cur" && [ "$(state_get mode)" = "vpn" ] \
+     && curl -s -o /dev/null --max-time 4 "$PROBE_URL"; then
+    ok "Already connected via $cur"; return 0
+  fi
+  total=$(printf '%s\n' "$cands" | grep -c .)
+  for name in $cands; do
+    if connect_to "$name"; then
+      [ "$(state_get ghost)" = "1" ] && say "  Ghost mode is still on: Tor runs over the VPN."
+      say "  Check it: cloak where   (or cloak test)"
+      return 0
+    fi
+    [ "$total" -gt 1 ] && warn "Trying the next '$want' server ..."
+  done
+  bad "No working server for '$want'. Internet stays BLOCKED (fail-closed)."
+  say "  Try another location (cloak locations), or 'sudo cloak off' for normal internet."
+  exit 1
+}
+
+
+cmd_down() {
+  need_root down; lock
+  [ "$(state_get ghost)" = "1" ] && ghost_off quiet
+  pf_apply panic
+  state_set mode locked
+  teardown_tunnels
+  warn "Tunnel down. Internet is BLOCKED by the kill switch."
+  say "  Reconnect: sudo cloak up    Normal internet: sudo cloak off"
+}
+
+cmd_off() {
+  need_root off; lock
+  [ "${1:-}" = "from-watchdog" ] || watchdog_stop
+  [ "$(state_get ghost)" = "1" ] && ghost_off quiet
+  teardown_tunnels
+  # wg-quick's background helper restores DNS when it notices the tunnel is gone;
+  # stop it first so it cannot overwrite what we put back.
+  wgq_stop
+  pf_restore
+  dns_restore
+  v6_restore
+  tz_restore
+  for k in active wg_if endpoints ghost mode wg.err net.saved watchdog.kind; do state_del "$k"; done
+  warn "Cloak is OFF. You are on your normal, unprotected connection."
+}
+
+cmd_resetnet() {
+  need_root resetnet; lock
+  [ -n "$(state_get mode)" ] || die "cloak is off: there is nothing to protect yet (sudo cloak up)"
+  say "Restarting the network card (kill switch stays armed) ..."
+  reset_network
+  i=0
+  while [ $i -lt 20 ] && [ "$(state_get mode)" = "vpn" ]; do
+    [ -n "$(handshake_age "$(state_get wg_if)")" ] && curl -s -o /dev/null --max-time 4 "$PROBE_URL" && break
+    sleep 1; i=$((i+1))
+  done
+  lf=$(leftover_flows)
+  if [ -n "$lf" ]; then warn "Still outside the tunnel:"; printf '%s\n' "$lf"; else ok "No connections left outside the tunnel"; fi
+}
+
+cmd_flows() {
+  need_root flows
+  lf=$(leftover_flows)
+  if [ -n "$lf" ]; then bad "Connections on the real network card (outside the tunnel):"; printf '%s\n' "$lf"
+  else ok "No connections outside the tunnel (besides the VPN handshake)"; fi
+}
+
+cmd_panic() {
+  need_root panic; lock
+  state_set mode panic
+  pf_apply panic
+  bad "PANIC: all network traffic is cut, tunnel and Tor included."
+  say "  Recover: sudo cloak up   or   sudo cloak off"
+}
+
+# ---------- ghost mode (Tor) ----------
+tor_pid() {
+  p=$(cat "$TOR_DATA/tor.pid" 2>/dev/null)
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null && { echo "$p"; return 0; }
+  pgrep -f "tor -f $TORRC" 2>/dev/null | head -1
+}
+tor_signal() { p=$(tor_pid); [ -n "$p" ] && kill -"$1" "$p" 2>/dev/null; return 0; }
+
+write_torrc() {
+  exitcc=$(setting tor_exit)
+  {
+    say "# generated by cloak"
+    say "SocksPort 127.0.0.1:$SOCKS_PORT IsolateDestAddr IsolateDestPort"
+    say "DNSPort 127.0.0.1:53"
+    say "ClientUseIPv6 0"
+    say "ClientUseIPv4 1"
+    say "User $TOR_USER"
+    say "DataDirectory $TOR_DATA"
+    say "PidFile $TOR_DATA/tor.pid"
+    say "Log notice file $TOR_LOG"
+    say "RunAsDaemon 1"
+    say "AvoidDiskWrites 1"
+    say "SafeLogging 1"
+    [ -f "$BREW_PREFIX/share/tor/geoip" ]  && say "GeoIPFile $BREW_PREFIX/share/tor/geoip"
+    [ -f "$BREW_PREFIX/share/tor/geoip6" ] && say "GeoIPv6File $BREW_PREFIX/share/tor/geoip6"
+    if [ -n "$exitcc" ] && [ "$exitcc" != "any" ]; then
+      say "ExitNodes {$exitcc}"
+      say "StrictNodes 1"
+    fi
+  } > "$TORRC"
+  chmod 644 "$TORRC"
+}
+
+tor_stop() {
+  p=$(tor_pid)
+  [ -n "$p" ] || { rm -f "$TOR_DATA/tor.pid"; return 0; }
+  kill "$p" 2>/dev/null
+  i=0
+  while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
+  kill -9 "$p" 2>/dev/null
+  rm -f "$TOR_DATA/tor.pid"
+}
+
+# Start Tor and wait for it to be usable. Returns 1 if it never finishes.
+tor_start() {
+  write_torrc
+  mkdir -p "$TOR_DATA"; chown "$TOR_USER:$TOR_USER" "$TOR_DATA"; chmod 700 "$TOR_DATA"
+  touch "$TOR_LOG"; chown "$TOR_USER:$TOR_USER" "$TOR_LOG"; chmod 640 "$TOR_LOG"
+  : > "$TOR_LOG"
+  tor -f "$TORRC" >/dev/null 2>&1 || return 1
+  i=0
+  while [ $i -lt "${1:-90}" ]; do
+    if grep -q 'Bootstrapped 100%' "$TOR_LOG" 2>/dev/null; then [ -t 1 ] && printf '\r%40s\r' ""; return 0; fi
+    [ -t 1 ] && printf '\r  Tor %s   ' "$(grep -o 'Bootstrapped [0-9]*%' "$TOR_LOG" 2>/dev/null | tail -1 | sed 's/Bootstrapped //')"
+    sleep 1; i=$((i+1))
+  done
+  [ -t 1 ] && printf '\n'
+  return 1
+}
+
+set_dns_all() {
+  network_services | while IFS= read -r svc; do
+    # shellcheck disable=SC2086
+    networksetup -setdnsservers "$svc" $1 >/dev/null 2>&1
+  done
+  dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null
+}
+
+save_and_set_network() {
+  saved="$STATE_DIR/net.saved"
+  : > "$saved"
+  network_services | while IFS= read -r svc; do
+    dns=$(networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ')
+    case "$dns" in *"aren't any"*) dns="Empty" ;; esac
+    printf '%s\t%s\n' "$svc" "$dns" >> "$saved"
+    networksetup -setdnsservers "$svc" 127.0.0.1 >/dev/null 2>&1
+    networksetup -setsocksfirewallproxy "$svc" 127.0.0.1 "$SOCKS_PORT" >/dev/null 2>&1
+    networksetup -setsocksfirewallproxystate "$svc" on >/dev/null 2>&1
+  done
+  dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null
+}
+
+restore_network() {
+  saved="$STATE_DIR/net.saved"
+  network_services | while IFS= read -r svc; do
+    networksetup -setsocksfirewallproxystate "$svc" off >/dev/null 2>&1
+  done
+  act=$(state_get active)
+  if [ "$(state_get mode)" = "vpn" ] && [ -n "$act" ] && [ -n "$(conf_dns "$CONF_DIR/$act.conf")" ]; then
+    set_dns_all "$(conf_dns "$CONF_DIR/$act.conf")"          # back to the VPN's own DNS
+  elif [ -f "$saved" ]; then
+    while IFS="$(printf '\t')" read -r svc dns; do
+      [ -n "$svc" ] || continue
+      # shellcheck disable=SC2086
+      networksetup -setdnsservers "$svc" $dns >/dev/null 2>&1
+    done < "$saved"
+  fi
+  rm -f "$saved"
+  dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null
+}
+
+ghost_on() {
+  command -v tor >/dev/null || die "tor missing. Run install.sh"
+  dscl . -read "/Users/$TOR_USER" >/dev/null 2>&1 || die "system user $TOR_USER missing. Run install.sh"
+  cc=${1:-}
+  prev_exit=$(setting tor_exit); [ -n "$prev_exit" ] || prev_exit=any
+  if [ -n "$cc" ]; then
+    cc=$(lower "$cc")
+    case "$cc" in any) ;; [a-z][a-z]) ;; *) die "use a 2-letter country code (cloak locations) or 'any'" ;; esac
+    set_setting tor_exit "$cc"
+  fi
+  if [ "$(state_get ghost)" = "1" ]; then
+    say "Switching Tor exit to $(upper "$(setting tor_exit)") ..."
+    tor_stop
+    if ! tor_start 90; then
+      warn "Tor has not finished connecting via $(upper "$(setting tor_exit)") yet (few exits there?). Log: $TOR_LOG"; return 0
+    fi
+    if tor_wait_web 45; then ok "Tor exit country: $(upper "$(setting tor_exit)")"; tz_follow; return 0; fi
+    bad "No working $(upper "$(setting tor_exit)") exit right now (Tor has few or none there)."
+    [ "$prev_exit" = "$(setting tor_exit)" ] && prev_exit=any
+    say "  Going back to $(upper "$prev_exit") so you are not left offline ..."
+    set_setting tor_exit "$prev_exit"
+    tor_stop
+    if tor_start 90 && tor_wait_web 45; then ok "Tor exit country: $(upper "$prev_exit")"; tz_follow
+    else warn "Tor is still connecting. It keeps trying (log: $TOR_LOG)."; fi
+    return 1
+  fi
+
+  dns_snapshot
+  state_set ghost 1
+  v6_off
+  if [ "$(state_get mode)" = "vpn" ]; then pf_apply vpn; else pf_apply panic; state_set mode ghost; fi
+
+  say "Starting Tor (this can take up to a minute) ..."
+  tor_stop
+  if ! tor_start 90; then
+    grep -q 'Bootstrapped' "$TOR_LOG" 2>/dev/null || { state_del ghost; [ "$(state_get mode)" = "ghost" ] && { pf_restore; state_del mode; } || pf_reapply; die "Tor failed to start. See $TOR_LOG"; }
+    warn "Tor is still connecting. It keeps trying in the background (log: $TOR_LOG)."
+  fi
+  save_and_set_network
+  ok "GHOST MODE ON. Only Tor can reach the internet now."
+  tz_follow
+  exitcc=$(setting tor_exit)
+  [ -n "$exitcc" ] && [ "$exitcc" != "any" ] && say "  Tor exit country: $(upper "$exitcc")"
+  if [ "$(state_get mode)" = "vpn" ]; then say "  Route: you -> VPN ($(state_get active)) -> Tor (3 relays) -> site"
+  else say "  Route: you -> Tor (3 relays) -> site   (tip: 'sudo cloak up' first for Tor over VPN)"; fi
+  say "  Apps that ignore the system proxy are blocked, not leaked. Use Tor Browser for the web."
+}
+
+ghost_off() {
+  restore_network
+  tor_stop
+  state_del ghost
+  if [ "$(state_get mode)" = "ghost" ]; then
+    pf_restore; state_del mode
+    [ "${1:-}" = "quiet" ] || warn "Ghost mode off. No VPN is running, so you are on your normal connection."
+  else
+    pf_reapply
+    [ "${1:-}" = "quiet" ] || ok "Ghost mode off. Traffic goes through the VPN only."
+  fi
+}
+
+# Wait until a page actually loads through Tor (an exit circuit exists).
+tor_wait_web() {
+  local i=0
+  while [ $i -lt "${1:-45}" ]; do
+    curl -s -o /dev/null --max-time 10 --proxy "$SOCKS" "$TRACE_URL" && return 0
+    sleep 3; i=$((i+13))
+  done
+  return 1
+}
+
+cmd_ghost() {
+  need_root "ghost $*"; lock
+  case "${1:-on}" in
+    on)  ghost_on "${2:-}" ;;
+    off) ghost_off ;;
+    [a-zA-Z][a-zA-Z]|any) ghost_on "$1" ;;
+    *) die "usage: sudo cloak ghost on [country] | off     e.g. sudo cloak ghost on de" ;;
+  esac
+}
+
+cmd_exit() {
+  need_root "exit $*"; lock
+  [ -n "${1:-}" ] || die "usage: sudo cloak exit <country code|any>   e.g. sudo cloak exit jp"
+  ghost_on "$1"
+}
+
+# ---------- Tor exit country list ----------
+refresh_tor_exits() {
+  tmp=$(mktemp)
+  proxy=""; [ "$(state_get ghost)" = "1" ] && proxy="--proxy $SOCKS"
+  # shellcheck disable=SC2086
+  curl -s --max-time 40 $proxy -o "$tmp" "https://onionoo.torproject.org/details?flag=Exit&running=true&fields=country,country_name" || { rm -f "$tmp"; return 1; }
+  # Parse JSON with macOS's built-in JavaScript (no extra dependencies).
+  osascript -l JavaScript - "$tmp" > "$tmp.out" 2>/dev/null <<'EOF' || { rm -f "$tmp" "$tmp.out"; return 1; }
+ObjC.import('Foundation');
+function run(argv) {
+  var s = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null).js;
+  var d = JSON.parse(s), c = {};
+  d.relays.forEach(function (r) {
+    if (!r.country) return;
+    if (!c[r.country]) c[r.country] = { n: 0, name: r.country_name || r.country };
+    c[r.country].n++;
+  });
+  return Object.keys(c).sort(function (a, b) { return c[b].n - c[a].n; })
+    .map(function (k) { return k + '\t' + c[k].name + '\t' + c[k].n; }).join('\n');
+}
+EOF
+  [ -s "$tmp.out" ] || { rm -f "$tmp" "$tmp.out"; return 1; }
+  if [ -w "$CONF_DIR" ]; then install -m 644 "$tmp.out" "$TOR_EXITS"; else cp "$tmp.out" "${TMPDIR:-/tmp}/cloak-tor-exits"; fi
+  rm -f "$tmp" "$tmp.out"
+}
+tor_exits_file() {
+  if [ -s "$TOR_EXITS" ]; then echo "$TOR_EXITS"
+  elif [ -s "${TMPDIR:-/tmp}/cloak-tor-exits" ]; then echo "${TMPDIR:-/tmp}/cloak-tor-exits"; fi
+}
+
+cmd_locations() {
+  if [ "${1:-}" = "--refresh" ] || [ -z "$(tor_exits_file)" ]; then
+    refresh_tor_exits || warn "could not download the Tor exit list (offline or blocked)"
+  fi
+  act=$(state_get active); exitcc=$(setting tor_exit)
+
+  say "${B}VPN locations${N}   switch: sudo cloak up <name or country code>"
+  found=0
+  for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue; found=1
+    n=$(basename "$f" .conf)
+    line=$(speed_line "vpn:$n")
+    rating=$(printf '%s' "$line" | cut -f4); mbps=$(printf '%s' "$line" | cut -f2); ms=$(printf '%s' "$line" | cut -f3)
+    loc=$(printf '%s' "$line" | cut -f5)
+    tag=""; [ "$n" = "$act" ] && tag=" ${G}◀ connected${N}"
+    detail=""; [ "$rating" != "dead" ] && [ -n "$mbps" ] && detail="$mbps Mbps, ${ms} ms"
+    printf '  %-16s %-3s  %s  %s%s\n' "$n" "${loc:---}" "$(rating_badge "$rating")" "$detail" "$tag"
+  done
+  [ "$found" = 1 ] || say "  none yet. Import Proton Free configs: sudo cloak import ~/Downloads/*.conf"
+
+  say ""
+  say "${B}Tor exit countries${N}   switch: sudo cloak ghost on <cc>   (already in ghost: sudo cloak exit <cc>)"
+  ef=$(tor_exits_file)
+  if [ -n "$ef" ]; then
+    while IFS="$(printf '\t')" read -r cc name count; do
+      [ -n "$cc" ] || continue
+      line=$(speed_line "tor:$cc")
+      rating=$(printf '%s' "$line" | cut -f4); mbps=$(printf '%s' "$line" | cut -f2); ms=$(printf '%s' "$line" | cut -f3)
+      detail=""; [ "$rating" != "dead" ] && [ -n "$mbps" ] && detail="$mbps Mbps, ${ms} ms"
+      tag=""; [ "$cc" = "$exitcc" ] && [ "$(state_get ghost)" = "1" ] && tag=" ${G}◀ current exit${N}"
+      printf '  %-3s %-22s %5s exits  %s  %s%s\n' "$cc" "$(printf '%s' "$name" | cut -c1-22)" "$count" "$(rating_badge "$rating")" "$detail" "$tag"
+    done < "$ef"
+    say "  ${D}any = let Tor pick (fastest, most anonymous)${N}"
+  else
+    say "  list unavailable. Run: cloak locations --refresh"
+  fi
+}
+
+# ---------- measuring ----------
+# measure <bytes> [curl proxy args...]   sets M_MBPS M_MS M_LOC M_IP
+measure() {
+  bytes=$1; shift
+  M_MBPS=0; M_MS=0; M_LOC=""; M_IP=""
+  trace=$(curl -s --max-time 20 "$@" -w '\nTTFB=%{time_starttransfer}' "$TRACE_URL" 2>/dev/null)
+  M_LOC=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p')
+  M_IP=$(printf '%s\n' "$trace" | sed -n 's/^ip=//p')
+  [ -n "$M_IP" ] || return 1
+  ttfb=$(printf '%s\n' "$trace" | sed -n 's/^TTFB=//p')
+  M_MS=$(awk -v t="${ttfb:-0}" 'BEGIN{printf "%d", t*1000}')
+  bps=$(curl -s -o /dev/null --max-time 25 "$@" -w '%{speed_download}' "$SPEED_URL$bytes" 2>/dev/null)
+  M_MBPS=$(awk -v b="${bps:-0}" 'BEGIN{printf "%.1f", b*8/1000000}')
+  return 0
+}
+# Rate against YOUR connection without VPN (saved as baseline), so a location is
+# "fast" when it keeps most of your normal speed. Without a baseline: fixed numbers.
+rate() { # mbps ms -> fast|ok|slow
+  awk -v m="$1" -v l="$2" -v bm="$(setting baseline_mbps)" -v bl="$(setting baseline_ms)" 'BEGIN{
+    if (bm+0 > 0) {
+      if (bl+0 <= 0) bl = 500
+      if (m >= 0.7*bm && l <= 2.0*bl + 300) print "fast"
+      else if (m >= 0.35*bm && l <= 4.0*bl + 600) print "ok"
+      else print "slow"
+    } else {
+      if (m>=15 && l<900) print "fast"; else if (m>=4 && l<2500) print "ok"; else print "slow"
+    }}'
+}
+measure_baseline() {
+  [ -z "$(state_get mode)" ] || return 0          # only meaningful with cloak off
+  if measure 10000000; then
+    set_setting baseline_mbps "$M_MBPS"; set_setting baseline_ms "$M_MS"
+    say "  Your connection without VPN: $M_MBPS Mbps, $M_MS ms (ratings are relative to this)"
+  fi
+}
+
+speedtest_vpn() {
+  [ "$(state_get ghost)" = "1" ] && die "turn ghost mode off first (sudo cloak ghost off); the VPN test measures the VPN alone"
+  prev_mode=$(state_get mode); prev_act=$(state_get active)
+  names="$*"
+  if [ -z "$names" ]; then
+    for f in "$CONF_DIR"/*.conf; do [ -e "$f" ] && names="$names $(basename "$f" .conf)"; done
+  fi
+  [ -n "$names" ] || die "no VPN configs imported yet"
+  say "${B}VPN speed test${N} (10 MB download + response time per location)"
+  measure_baseline
+  for want in $names; do
+    sn=$(resolve_location "$want") || { bad "unknown location $want"; continue; }
+    if connect_to "$sn" >/dev/null 2>&1; then
+      if measure 10000000; then
+        r=$(rate "$M_MBPS" "$M_MS")
+        speed_set "vpn:$sn" "$M_MBPS" "$M_MS" "$r" "$M_LOC" "$M_IP"
+        printf '  %-16s %-3s  %s  %s Mbps, %s ms  (exit IP %s)\n' "$sn" "$M_LOC" "$(rating_badge "$r")" "$M_MBPS" "$M_MS" "$M_IP"
+      else
+        speed_set "vpn:$sn" 0 0 dead "" ""
+        printf '  %-16s      %s  connected but no traffic passed\n' "$sn" "$(rating_badge dead)"
+      fi
+    else
+      printf '  %-16s      %s  %s\n' "$sn" "$(rating_badge dead)" "$(sed 's/^NODATA: //' "$STATE_DIR/wg.err" 2>/dev/null | tail -1)"
+    fi
+  done
+  # Put things back the way they were.
+  if [ "$prev_mode" = "vpn" ] && [ -n "$prev_act" ]; then connect_to "$prev_act" >/dev/null 2>&1 && say "Back on $prev_act."
+  elif [ -z "$prev_mode" ]; then teardown_tunnels; pf_restore; for k in mode endpoints; do state_del $k; done; say "Back to normal (cloak off)."
+  else pf_apply panic; state_set mode locked; teardown_tunnels; say "Back to locked."; fi
+}
+
+speedtest_tor() {
+  [ "$(state_get ghost)" = "1" ] || die "turn ghost mode on first (sudo cloak ghost on)"
+  prev=$(setting tor_exit)
+  ccs="$*"
+  if [ -z "$ccs" ]; then
+    ef=$(tor_exits_file); [ -n "$ef" ] || refresh_tor_exits; ef=$(tor_exits_file)
+    [ -n "$ef" ] || die "no Tor exit list (cloak locations --refresh)"
+    ccs=$(cut -f1 "$ef" | tr '\n' ' ')
+  fi
+  total=$(echo $ccs | wc -w | tr -d ' ')
+  [ -n "$(setting baseline_mbps)" ] || say "  (tip: run 'sudo cloak speedtest vpn' once with cloak off to set your baseline)"
+  say "${B}Tor speed test${N}: $total countries (3 MB through Tor each, about 40s per country)"
+  for cc in $ccs; do
+    cc=$(lower "$cc")
+    set_setting tor_exit "$cc"; tor_stop
+    if ! tor_start 60 >/dev/null; then
+      speed_set "tor:$cc" 0 0 dead "" ""
+      printf '  %-3s %s  Tor could not build a circuit\n' "$cc" "$(rating_badge dead)"; continue
+    fi
+    if measure 3000000 --proxy "$SOCKS"; then
+      r=$(rate "$M_MBPS" "$M_MS")
+      note=""; [ -n "$M_LOC" ] && [ "$(lower "$M_LOC")" != "$cc" ] && note="  (sites geolocate it as $M_LOC)"
+      speed_set "tor:$cc" "$M_MBPS" "$M_MS" "$r" "$M_LOC" "$M_IP"
+      printf '  %-3s %s  %s Mbps, %s ms%s\n' "$cc" "$(rating_badge "$r")" "$M_MBPS" "$M_MS" "$note"
+    else
+      speed_set "tor:$cc" 0 0 dead "" ""
+      printf '  %-3s %s  no traffic passed\n' "$cc" "$(rating_badge dead)"
+    fi
+  done
+  set_setting tor_exit "${prev:-any}"; tor_stop; tor_start 90 >/dev/null
+  say "Tor exit back to $(upper "${prev:-any}")."
+}
+
+cmd_speedtest() {
+  need_root "speedtest $*"; lock
+  what=${1:-vpn}; [ $# -gt 0 ] && shift
+  case "$what" in
+    vpn) speedtest_vpn "$@" ;;
+    tor) speedtest_tor "$@" ;;
+    *) die "usage: sudo cloak speedtest vpn [names...] | tor [country codes...]" ;;
+  esac
+  say "Results are saved. See them: cloak locations"
+}
+
+# Where do sites think I am?
+# Country of an IPv4 address from Tor's GeoIP file (lines: start,end,CC as integers).
+ip_country() {
+  local db
+  db=$(ls /opt/homebrew/share/tor/geoip /usr/local/share/tor/geoip 2>/dev/null | head -1)
+  [ -n "$db" ] || return 0
+  printf '%s\n' "$1" | grep -Eq '^[0-9]+([.][0-9]+){3}$' || return 0
+  awk -F, -v ip="$1" 'BEGIN{split(ip,o,"."); n=((o[1]*256+o[2])*256+o[3])*256+o[4]}
+    /^[0-9]/ { if ($1+0 <= n && n <= $2+0) { print $3; exit } }' "$db"
+}
+
+cmd_where() {
+  if [ "$(state_get ghost)" = "1" ]; then set -- --proxy "$SOCKS"; else set --; fi
+  t=$(curl -s --max-time 20 "$@" "$TRACE_URL")
+  ip=$(printf '%s\n' "$t" | sed -n 's/^ip=//p'); loc=$(printf '%s\n' "$t" | sed -n 's/^loc=//p')
+  [ -n "$ip" ] || { bad "no internet right now (mode: $(state_get mode))"; exit 1; }
+  if [ "$loc" = "T1" ]; then   # Cloudflare labels every Tor exit "T1"; ask Tor's own GeoIP database
+    gc=$(ip_country "$ip"); loc="${gc:-??} (a Tor exit)"
+  fi
+  say "Sites see ${B}$ip${N} in ${B}$loc${N}  (mode: $(state_get mode)$( [ "$(state_get ghost)" = 1 ] && printf ', ghost'))"
+}
+
+# ---------- watchdog ----------
+online() {
+  if [ "$(state_get ghost)" = "1" ]; then
+    curl -s -o /dev/null --max-time 15 --proxy "$SOCKS" "$TRACE_URL"
+  else
+    curl -s -o /dev/null --max-time 8 "$TRACE_URL"
+  fi
+}
+watchdog_stop() {
+  p=$(state_get watchdog.pid)
+  [ -n "$p" ] && [ "$p" != "$$" ] && kill "$p" 2>/dev/null
+  state_del watchdog.pid; state_del watchdog.kind
+}
+watchdog_loop() {
+  kind=$1; limit=$2
+  echo "$(date) watchdog $kind started (limit ${limit}s)"
+  bad_since=""
+  while :; do
+    sleep 10
+    mode=$(state_get mode)
+    [ -n "$mode" ] || { echo "$(date) cloak is off; watchdog exits"; state_del watchdog.pid; state_del watchdog.kind; exit 0; }
+    # Another command is mid-switch: give it time (but not forever).
+    if [ -d "$STATE_DIR/lock" ]; then
+      age=$(( $(now) - $(stat -f %m "$STATE_DIR/lock" 2>/dev/null || now) ))
+      [ "$age" -lt 600 ] && continue
+    fi
+    if online; then bad_since=""; continue; fi
+    [ -n "$bad_since" ] || { bad_since=$(now); echo "$(date) connection lost (mode $mode)"; }
+    down_for=$(( $(now) - bad_since ))
+    [ "$down_for" -lt "$limit" ] && continue
+    case "$kind" in
+      safety)
+        echo "$(date) SAFETY: no connection for ${down_for}s -> turning cloak off"
+        "$SELF" off from-watchdog
+        state_del watchdog.pid; state_del watchdog.kind; exit 0 ;;
+      reconnect)
+        act=$(state_get active)
+        if [ "$mode" = "vpn" ] && [ -n "$act" ]; then
+          echo "$(date) reconnecting to $act"
+          "$SELF" up "$act" && bad_since=""
+        fi ;;
+    esac
+  done
+}
+cmd_watchdog() {
+  need_root "watchdog $*"
+  case "${1:-}" in
+    safety|reconnect)
+      kind=$1
+      if [ "$kind" = safety ]; then limit=${2:-180}; else limit=${2:-45}; fi
+      watchdog_stop
+      nohup "$SELF" _watchdog_loop "$kind" "$limit" >> "$WATCHDOG_LOG" 2>&1 </dev/null &
+      state_set watchdog.pid "$!"; state_set watchdog.kind "$kind"
+      if [ "$kind" = safety ]; then ok "Safety watchdog on: if there is no internet for ${limit}s, cloak turns itself OFF."
+      else ok "Auto-reconnect on: if the tunnel is dead for ${limit}s, cloak reconnects (kill switch stays on)."; fi ;;
+    off) watchdog_stop; ok "Watchdog off" ;;
+    *) die "usage: sudo cloak watchdog safety [secs] | reconnect [secs] | off" ;;
+  esac
+}
+
+# ---------- leak audit: capture anything leaving the real network card ----------
+cmd_audit() {
+  need_root "audit $*"
+  secs=${1:-30}; scope=${2:-current}
+  ifs=$(active_physical_ifaces)
+  [ -n "$ifs" ] || die "no active network interface"
+  filter="not (udp and (port 67 or port 68))"
+  if [ "$scope" = "all" ]; then eps=$(for f in "$CONF_DIR"/*.conf; do conf_endpoints "$f"; done | sort -u)
+  else eps=$(state_get endpoints); fi
+  while read -r ip port; do
+    [ -n "$ip" ] && filter="$filter and not (host $ip and udp port $port)"
+  done <<EOF
+$eps
+EOF
+  [ "$(setting allow_lan)" = "on" ] && filter="$filter and not dst net 10.0.0.0/8 and not dst net 172.16.0.0/12 and not dst net 192.168.0.0/16 and not dst net 224.0.0.0/4 and not dst net 169.254.0.0/16"
+  out=$(mktemp)
+  say "Watching ${B}$ifs${N} for ${secs}s: any outgoing packet that is not the VPN handshake or DHCP is a leak ..."
+  for i in $ifs; do
+    # Outgoing = sent by THIS Mac's card (its hardware address). Other devices on
+    # the same Wi-Fi (phones announcing themselves) are not your leaks.
+    mac=$(ifconfig "$i" 2>/dev/null | awk '/ether /{print $2; exit}')
+    myip=$(ipconfig getifaddr "$i" 2>/dev/null)
+    if [ -n "$mac" ]; then f="ether src $mac and (ip or ip6) and $filter"
+    elif [ -n "$myip" ]; then f="ip and src host $myip and $filter"
+    else f="ip6 and not icmp6 and $filter"; fi
+    run_timeout "$secs" tcpdump -l -n -i "$i" "$f" >> "$out" 2>/dev/null &
+  done
+  wait
+  count=$(grep -c . "$out" 2>/dev/null | tr -d ' ')
+  if [ "${count:-0}" -eq 0 ]; then ok "No leaks: nothing left outside the tunnel in ${secs}s"
+  else bad "$count packet(s) left outside the tunnel:"; head -25 "$out" | sed 's/^/    /'; fi
+  rm -f "$out"
+  [ "${count:-0}" -eq 0 ]
+}
+
+# ---------- identity scrubbing ----------
+random_mac() {
+  hex=$(openssl rand -hex 6)
+  first=$(( (0x${hex:0:2} | 2) & 254 ))   # locally administered, unicast
+  printf '%02x:%s:%s:%s:%s:%s\n' "$first" "${hex:2:2}" "${hex:4:2}" "${hex:6:2}" "${hex:8:2}" "${hex:10:2}"
+}
+
+cmd_scrub() {
+  need_root scrub; lock
+  mkdir -p "$SAVE_DIR"; chmod 700 "$SAVE_DIR"
+  if [ ! -f "$SAVE_DIR/names" ]; then
+    {
+      printf 'ComputerName\t%s\n' "$(scutil --get ComputerName 2>/dev/null)"
+      printf 'LocalHostName\t%s\n' "$(scutil --get LocalHostName 2>/dev/null)"
+      printf 'HostName\t%s\n' "$(scutil --get HostName 2>/dev/null)"
+    } > "$SAVE_DIR/names"
+  fi
+  scutil --set ComputerName "MacBook"
+  scutil --set LocalHostName "MacBook"
+  scutil --set HostName "MacBook"
+  ok "Computer name is now the generic 'MacBook' (was saved for 'cloak unscrub')"
+
+  fw=/usr/libexec/ApplicationFirewall/socketfilterfw
+  if [ -x "$fw" ]; then
+    $fw --setglobalstate on >/dev/null 2>&1
+    $fw --setstealthmode on >/dev/null 2>&1
+    $fw --setallowsigned off >/dev/null 2>&1
+    $fw --setallowsignedapp off >/dev/null 2>&1
+    ok "Firewall on, stealth mode on (your Mac ignores pings and port scans)"
+  fi
+
+  defaults write /Library/Preferences/com.apple.mDNSResponder.plist NoMulticastAdvertisements -bool YES
+  killall -HUP mDNSResponder 2>/dev/null
+  ok "Bonjour advertising off (your Mac no longer announces itself on the LAN)"
+
+  dev=$(wifi_device)
+  if [ -n "$dev" ]; then
+    new=$(random_mac)
+    ifconfig "$dev" ether "$new" 2>/dev/null
+    cur=$(ifconfig "$dev" | awk '/ether/{print $2}')
+    if [ "$cur" = "$new" ]; then
+      ok "Wi-Fi MAC address randomized to $new (resets at reboot)"
+    else
+      warn "macOS refused a manual MAC change on $dev (normal on newer Macs)."
+      say  "  Use Apple's built-in version instead: System Settings > Wi-Fi > (i) next to your"
+      say  "  network > Private Wi-Fi address > ${B}Rotating${N}. Do this for every network."
+    fi
+  fi
+}
+
+cmd_unscrub() {
+  need_root unscrub; lock
+  if [ -f "$SAVE_DIR/names" ]; then
+    while IFS="$(printf '\t')" read -r key val; do
+      [ -n "$val" ] && scutil --set "$key" "$val"
+    done < "$SAVE_DIR/names"
+    rm -f "$SAVE_DIR/names"
+    ok "Computer name restored"
+  fi
+  defaults delete /Library/Preferences/com.apple.mDNSResponder.plist NoMulticastAdvertisements 2>/dev/null
+  killall -HUP mDNSResponder 2>/dev/null
+  ok "Bonjour restored. The firewall and stealth mode stay on (they are good to keep)."
+}
+
+# ---------- settings commands ----------
+cmd_lan() {
+  need_root "lan $*"; lock
+  case "${1:-}" in
+    on|off) set_setting allow_lan "$1"; pf_reapply; ok "Local network access: $1" ;;
+    *) die "usage: sudo cloak lan on|off   (on = printers/AirPlay work while protected)" ;;
+  esac
+}
+
+cmd_lockdown() {
+  need_root "lockdown $*"; lock
+  case "${1:-}" in
+    on)
+      cat > "$LAUNCHD_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LAUNCHD_LABEL</string>
+  <key>ProgramArguments</key><array><string>/usr/local/bin/cloak</string><string>boot</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>/var/log/cloak-boot.log</string>
+  <key>StandardOutPath</key><string>/var/log/cloak-boot.log</string>
+</dict></plist>
+EOF
+      chown root:wheel "$LAUNCHD_PLIST"; chmod 644 "$LAUNCHD_PLIST"
+      set_setting autoconnect "${2:-yes}"
+      ok "Lockdown ON: at every boot the internet is blocked until the VPN is up,"
+      say "  and cloak auto-connects to '$(setting default)'. Undo: sudo cloak lockdown off"
+      ;;
+    off)
+      launchctl bootout system "$LAUNCHD_PLIST" 2>/dev/null
+      rm -f "$LAUNCHD_PLIST"
+      ok "Lockdown off: no protection is applied at boot"
+      ;;
+    *) die "usage: sudo cloak lockdown on|off" ;;
+  esac
+}
+
+cmd_boot() {
+  need_root boot; lock
+  state_set mode locked
+  pf_apply panic
+  echo "$(date) cloak boot: kill switch applied"
+  [ "$(setting autoconnect)" = "yes" ] || exit 0
+  name=$(setting default); [ -n "$name" ] || exit 0
+  i=0
+  while [ $i -lt 120 ]; do
+    route -n get default >/dev/null 2>&1 && break
+    sleep 2; i=$((i+2))
+  done
+  connect_to "$name" || exit 1
+}
+
+# ---------- status / tests ----------
+cmd_status() {
+  mode=$(state_get mode); ghost=$(state_get ghost); act=$(state_get active)
+  say "${B}cloak $VERSION${N}"
+  case "$mode" in
+    vpn)    ok "Protected: VPN ${B}$act${N} on $(state_get wg_if), kill switch armed" ;;
+    locked) warn "Locked: kill switch on, no tunnel. Internet is blocked." ;;
+    panic)  bad "Panic: all traffic cut" ;;
+    ghost)  ok "Ghost (Tor only, no VPN underneath)" ;;
+    *)      bad "Off: normal, unprotected connection" ;;
+  esac
+  if [ "$ghost" = "1" ]; then
+    e=$(setting tor_exit); ok "Ghost mode: all traffic forced through Tor (exit: $(upper "${e:-any}"))"
+  fi
+  if [ -n "$mode" ]; then
+    [ "$(setting allow_lan)" = "on" ] && say "  Local network: allowed" || say "  Local network: blocked"
+  fi
+  [ -f "$LAUNCHD_PLIST" ] && say "  Lockdown at boot: on" || say "  Lockdown at boot: off"
+  wk=$(state_get watchdog.kind); [ -n "$wk" ] && say "  Watchdog: $wk"
+  if [ "$(id -u)" -eq 0 ] && [ -n "$act" ]; then
+    age=$(handshake_age "$(state_get wg_if)")
+    say "  Last handshake: ${age:-never}s ago"
+  fi
+}
+
+cmd_test() {
+  ghost=$(state_get ghost); mode=$(state_get mode); wg_if=$(state_get wg_if)
+  say "${B}Leak test${N}  (mode: ${mode:-off}$( [ "$ghost" = 1 ] && printf ', ghost'))"
+  say ""
+  if [ "$ghost" = "1" ]; then
+    r=$(curl -s --max-time 25 --proxy "$SOCKS" https://check.torproject.org/api/ip)
+    if printf '%s' "$r" | grep -q '"IsTor":true'; then
+      ok "Tor works. Sites see a Tor exit: $(printf '%s' "$r" | sed -E 's/.*"IP":"([^"]*)".*/\1/')"
+    else
+      bad "Tor check failed: ${r:-no answer}"
+    fi
+    if curl -s --max-time 6 -o /dev/null "$TRACE_URL" 2>/dev/null; then
+      bad "A direct (non-Tor) connection got out. That is a leak."
+    else
+      ok "Direct connections are blocked (apps cannot bypass Tor)"
+    fi
+  else
+    j=$(curl -s --max-time 10 https://am.i.mullvad.net/json)
+    if [ -z "$j" ]; then
+      [ "$mode" = "vpn" ] && bad "No internet through the tunnel" || ok "No internet (the kill switch is blocking)"
+    else
+      ip=$(printf '%s' "$j" | sed -nE 's/.*"ip":"([^"]*)".*/\1/p')
+      country=$(printf '%s' "$j" | sed -nE 's/.*"country":"([^"]*)".*/\1/p')
+      org=$(printf '%s' "$j" | sed -nE 's/.*"organization":"([^"]*)".*/\1/p')
+      say "  Sites see: ${B}$ip${N}  ($country, $org)"
+      if [ "$mode" = "vpn" ]; then ok "That should be your VPN provider, not your ISP"; else bad "Cloak is off: that is your REAL address"; fi
+    fi
+  fi
+
+  if curl -6 -s --max-time 5 https://ipv6.am.i.mullvad.net >/dev/null 2>&1; then
+    bad "IPv6 got out. That is a leak."
+  else
+    ok "No IPv6 traffic got out"
+  fi
+
+  say ""
+  say "  DNS servers in use:"
+  leak=0
+  for ns in $(scutil --dns | awk '/nameserver\[[0-9]+\]/{print $3}' | sort -u); do
+    iface=$(route -n get "$ns" 2>/dev/null | awk '/interface:/{print $2}')
+    case "$ns" in
+      127.0.0.1) say "    $ns  (Tor, local)" ;;
+      *) if [ -n "$wg_if" ] && [ "$iface" = "$wg_if" ]; then say "    $ns  via tunnel $iface"
+         elif [ -n "$mode" ]; then say "    $ns  via $iface (blocked by the kill switch)"
+         else say "    $ns  via $iface"; leak=1; fi ;;
+    esac
+  done
+  [ "$leak" = 1 ] && bad "DNS goes to your normal network (cloak is off)" || ok "DNS cannot leak outside the tunnel"
+
+  say ""
+  say "${D}Not testable from here: WebRTC and browser fingerprinting. Use Tor Browser,"
+  say "or check https://whoer.net and https://coveryourtracks.eff.org in your browser."
+  say "For a packet-level check run: sudo cloak audit 30${N}"
+}
+
+cmd_help() {
+  cat <<EOF
+${B}cloak $VERSION${N}: a fail-closed privacy tunnel for macOS
+
+${B}Locations${N}
+  cloak locations [--refresh]            every VPN location + Tor exit country, with speed
+  sudo cloak import <files.conf...>      add WireGuard configs (Proton Free, WARP, Mullvad)
+  sudo cloak up [name|country]           connect (kill switch on); 'up nl' picks the fastest NL
+  sudo cloak ghost on [cc]               all traffic through Tor, exiting in country cc
+  sudo cloak exit <cc|any>               change the Tor exit country while in ghost mode
+  cloak where                            the IP and country sites see right now
+
+${B}Connection${N}
+  sudo cloak down                        disconnect, internet stays BLOCKED
+  sudo cloak off                         disconnect, back to normal internet
+  sudo cloak ghost off                   leave Tor, keep the VPN
+  sudo cloak panic                       cut every connection right now
+
+${B}Speed and safety${N}
+  sudo cloak speedtest vpn [names]       test every VPN location, mark fast / ok / slow
+  sudo cloak speedtest tor [codes]       test Tor exit countries (needs ghost on)
+  sudo cloak watchdog reconnect          auto-reconnect if the tunnel dies
+  sudo cloak watchdog safety [secs]      auto turn OFF if offline for secs (for testing)
+  sudo cloak audit [secs]                capture any packet leaving outside the tunnel
+  sudo cloak flows                       list live connections still on the real network card
+  sudo cloak resetnet                    restart Wi-Fi so old connections must use the tunnel
+  sudo cloak resetwifi first|always|off  when cloak restarts Wi-Fi on connect (default: first)
+  sudo cloak ipv6 off|keep               turn IPv6 off while protected (default: off)
+  sudo cloak tz match|keep               clock time zone follows the exit country (default: keep)
+
+${B}Identity and settings${N}
+  sudo cloak scrub | unscrub             generic hostname, random MAC, stealth firewall
+  sudo cloak lan on|off                  allow printers/AirPlay on the local network
+  sudo cloak lockdown on|off             block the internet from boot until the VPN is up
+  cloak status | cloak test              what is on / IP, DNS, IPv6, Tor leak test
+
+If the internet stops working: ${B}sudo cloak off${N}
+EOF
+}
+
+# ---------- debugging: print rules without touching the system ----------
+cmd_rules() {
+  STATE_DIR=$(mktemp -d)
+  [ -n "${2:-}" ] && state_set wg_if "$2"
+  [ "${3:-}" = "ghost" ] && state_set ghost 1
+  [ -n "${4:-}" ] && state_set endpoints "$4 ${5:-51820}"
+  pf_build "${1:-vpn}"
+  rm -rf "$STATE_DIR"
+}
+
+CMD=${1:-help}; [ $# -gt 0 ] && shift
+case "$CMD" in
+  import)   cmd_import "$@" ;;
+  list|ls|locations|loc) cmd_locations "$@" ;;
+  up|on|connect|switch) cmd_up "$@" ;;
+  down|disconnect) cmd_down ;;
+  off)      cmd_off "$@" ;;
+  panic)    cmd_panic ;;
+  ghost)    cmd_ghost "$@" ;;
+  exit)     cmd_exit "$@" ;;
+  where|ip) cmd_where ;;
+  speedtest|speed) cmd_speedtest "$@" ;;
+  watchdog) cmd_watchdog "$@" ;;
+  _watchdog_loop) watchdog_loop "$@" ;;
+  audit)    cmd_audit "$@" ;;
+  resetnet) cmd_resetnet ;;
+  flows)    cmd_flows ;;
+  tz) need_root "tz $*"; case "${1:-}" in match) set_setting tz match; ok "Time zone will follow the exit country"; [ -n "$(state_get mode)" ] && tz_follow ;; keep) set_setting tz keep; tz_restore; ok "Time zone left alone" ;; *) die "usage: sudo cloak tz match|keep" ;; esac ;;
+  ipv6) need_root "ipv6 $*"; case "${1:-}" in off|keep) set_setting ipv6 "$1"; ok "IPv6 while protected: $1" ;; *) die "usage: sudo cloak ipv6 off|keep" ;; esac ;;
+  resetwifi) need_root "resetwifi $*"; case "${1:-}" in first|always|off) set_setting reset_wifi "$1"; ok "Network reset on connect: $1" ;; *) die "usage: sudo cloak resetwifi first|always|off" ;; esac ;;
+  scrub)    cmd_scrub ;;
+  unscrub)  cmd_unscrub ;;
+  lan)      cmd_lan "$@" ;;
+  lockdown) cmd_lockdown "$@" ;;
+  boot)     cmd_boot ;;
+  status|st) cmd_status ;;
+  test|leaktest) cmd_test ;;
+  _rules)   cmd_rules "$@" ;;
+  version|--version|-v) say "cloak $VERSION" ;;
+  help|-h|--help) cmd_help ;;
+  *) die "unknown command '$CMD'. Try: cloak help" ;;
+esac
